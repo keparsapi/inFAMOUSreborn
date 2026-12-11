@@ -548,6 +548,9 @@ static MItem s_mi[] = {
 enum { MR_RESUME = MI_N, MR_QUIT = MI_N + 1, MR_N = MI_N + 2 };
 static int s_menu_inited, s_menu_sel, s_menu_confirm, s_menu_csel, s_restart_note;
 static ULONGLONG s_menu_t_open;
+/* v243P: F2 toggles the menu; a single press must not close and immediately re-open it (key bounce / a frame where
+ * the key is still down after menu_close), so neither transition is accepted for 250 ms after the last one. */
+static ULONGLONG s_menu_toggle_ok;
 static unsigned s_menu_prev;
 static float s_row_y0[MR_N], s_row_y1[MR_N], s_row_x0, s_row_x1, s_hint_r[4];
 static int s_hint_on, s_menu_quitonly;
@@ -602,12 +605,14 @@ static void menu_init(HWND hwnd)
 static void menu_open(void)
 {
     s_menu_open = 1; g_uiov_menu_open = 1; s_menu_sel = 0; s_menu_confirm = 0; s_menu_t_open = GetTickCount64();
+    s_menu_toggle_ok = s_menu_t_open + 250;
     s_menu_prev = 0xFFFFFFFFu;
     fprintf(stderr, "[settings] menu open\n");
 }
 static void menu_close(void)
 {
     s_menu_open = 0; g_uiov_menu_open = 0; s_menu_close_ms = GetTickCount64(); s_menu_need_clear = 1; s_menu_quitonly = 0;
+    s_menu_toggle_ok = s_menu_close_ms + 250;
     int dirty = 0; for (int i = 0; i < MI_N; i++) if (s_mi[i].cur != s_mi[i].saved) dirty = 1;
     if (dirty) { menu_save(); for (int i = 0; i < MI_N; i++) s_mi[i].saved = s_mi[i].cur; }
     fprintf(stderr, "[settings] menu closed\n");
@@ -637,10 +642,12 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
     if (!s_menu_inited) menu_init(hwnd);
     const int fg = hwnd && GetForegroundWindow() == hwnd;
     static int f10_was, sel_was, lb_was, rb_was;
-    const int f10 = 0;   /* F10 = trainer page now; Settings opens from the pause menu (g_uiov_request) */
+    /* v243P: F2 opens / closes this settings menu anywhere (the launcher's options window writes the same values to
+     * settings.ini); the pause menu's own "Settings" entry asks through g_uiov_request, and F10 stays the trainer. */
+    const int f10 = fg && (GetAsyncKeyState(VK_F2) & 0x8000);
     const int paused = g_uiov_paused_fn ? g_uiov_paused_fn() : 0;
     if (!s_menu_open) {
-        int open = f10 && !f10_was;
+        int open = f10 && !f10_was && now >= s_menu_toggle_ok;
         /* v195: the pause menu's own "Settings" / "Quit Game" entries (native, stubs.cpp) ask for us */
         const int req = g_uiov_request;
         if (req) { g_uiov_request = 0; if (!D.active) open = req; }
@@ -676,7 +683,7 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
     unsigned in = read_input(hwnd);
     if (s_menu_prev == 0xFFFFFFFFu) s_menu_prev = in;   /* keys held at open are ignored */
     unsigned dn = in & ~s_menu_prev; s_menu_prev = in;
-    if (f10 && !f10_was) { f10_was = f10; menu_close(); return 0; }
+    if (f10 && !f10_was && now >= s_menu_toggle_ok) { f10_was = f10; menu_close(); return 0; }
     f10_was = f10;
     if (now - s_menu_t_open < 150) dn = 0;
     if (s_menu_confirm) {

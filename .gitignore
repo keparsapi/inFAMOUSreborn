@@ -1,5 +1,8 @@
 /build/
 /dist/
+# Optional upscaler SDKs (DLSS is NVIDIA's, FSR AMD's); never committed
+/dlss-sdk/
+/fsr-sdk/
 installer/target/
 .installer/
 Play inFamous.cmd

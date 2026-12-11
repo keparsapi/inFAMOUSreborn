@@ -84,6 +84,17 @@ static u32           s_max_connect = 0;
 static u32           s_port_setting[CELL_PAD_MAX_PORT_NUM];
 static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];
 
+/* v243P: how many host ports the XInput sweep itself found a pad on.  Bluetooth Xbox pads on Windows 11 are
+ * surfaced through GameInput / WGI / HIDAPI instead of XInput, so pad_sdl3.c has to read them -- but a pad XInput
+ * does own would then show up twice.  rescan() skips an Xbox-typed SDL pad only while this is non-zero, which keeps
+ * the ports SDL-merged last tick (s_host_state[i].connected) out of the count. */
+#ifdef _WIN32
+static volatile LONG s_xi_connected = 0;
+#else
+static volatile int s_xi_connected = 0;
+#endif
+int pad_xinput_connected_count(void) { return (int)s_xi_connected; }
+
 /* Optional title-owned filter.  The generic runtime only exposes the completed
  * host-endian pad packet; a port can install a filter without teaching the
  * shared input backend about game-specific controls.  Called before pressure
@@ -691,6 +702,7 @@ static void pad_poll_xinput(void)
     }
     const int backoff = reprobe_ms > 0 && !(g_abx & 0x100);
     const unsigned long long now = backoff ? pad_now_ms() : 0;
+    int nconn = 0;   /* v243P */
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         XINPUT_STATE state;
         memset(&state, 0, sizeof(state));
@@ -708,6 +720,7 @@ static void pad_poll_xinput(void)
         next_probe[i] = 0;   /* v221B: connected -> read every poll */
 
         s_host_state[i].connected = 1;
+        nconn++;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
 
         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
@@ -761,11 +774,16 @@ static void pad_poll_xinput(void)
         s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
         s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
     }
+    InterlockedExchange(&s_xi_connected, nconn);   /* v243P: pad_sdl3.c accepts Xbox pads only while this is 0 */
+    { static int said = -1;   /* v243P: say when a pad arrives / leaves, so a Bluetooth Xbox pad can be checked in the log */
+      if (nconn != said) { said = nconn; printf("[cellPad] XInput pads: %d connected\n", nconn); fflush(stdout); } }
 }
 
 static void pad_init_backend(void)
 {
-    /* XInput needs no explicit init */
+    /* XInput needs no explicit init; one sweep here seeds v243P's pad count before pad_sdl3.c's first rescan, so a
+     * wired Xbox pad XInput owns is never opened a second time through SDL. */
+    pad_poll_xinput();
 }
 
 static void pad_shutdown_backend(void)

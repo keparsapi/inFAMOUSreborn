@@ -10,6 +10,8 @@
  *
  * Env: PAD_SDL=0 off (XInput only). PAD_STEAM_CONTROLLER=0 leave Steam Controllers to Steam. PAD_DEADZONE=<percent>
  *      radial stick deadzone (default 10). PAD_TOUCHPAD=0 the touchpad click does nothing (default: SELECT).
+ *      PAD_SDL_XBOX=0 do not read Xbox pads through SDL (WGI / GameInput / HIDAPI-Xbox): needed for an Xbox pad on
+ *      Bluetooth on Windows 11, which legacy XInput does not report at all.
  *      PAD_LIGHTBAR=off|RRGGBB light bar colour (default: SDL's player colour; "karma" is handled by the title).
  *      PAD_RUMBLE=0 no vibration (XInput too). PAD_SDL3_DLL=<path> a specific SDL3.dll.
  */

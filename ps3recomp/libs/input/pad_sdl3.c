@@ -59,7 +59,10 @@ static PadSdlPad s_snap[MAXPADS];
 static int s_nsnap = 0;
 static volatile LONG s_rumble_req[MAXPADS];   /* small << 8 | large */
 static float s_deadzone = 0.10f;
-static int s_touchpad = 1, s_rumble = 1, s_steam = 1;
+static int s_touchpad = 1, s_rumble = 1, s_steam = 1, s_xbox = 1;
+
+/* cellPad.c: the XInput sweep's connected-port count (XInput only, not SDL-merged pads). */
+extern int pad_xinput_connected_count(void);
 
 int pad_rumble_enabled(void)
 {
@@ -104,6 +107,7 @@ static int start(void)
     if ((e = getenv("PAD_DEADZONE")) && *e) { const float d = (float)atof(e) / 100.0f; if (d >= 0.0f && d <= 0.5f) s_deadzone = d; }
     if ((e = getenv("PAD_TOUCHPAD")) && *e == '0') s_touchpad = 0;
     if ((e = getenv("PAD_STEAM_CONTROLLER")) && *e == '0') s_steam = 0;
+    if ((e = getenv("PAD_SDL_XBOX")) && *e == '0') s_xbox = 0;
     s_rumble = pad_rumble_enabled();
     if ((e = getenv("PAD_LIGHTBAR")) && *e && g_pad_lightbar_rgb == 0) {
         if (!_stricmp(e, "off")) g_pad_lightbar_rgb = 0x01000000u;
@@ -118,12 +122,15 @@ static int start(void)
 #define SDL_LOAD(n) p_##n = (__typeof__(n)*)(void*)GetProcAddress(h, #n); if (!p_##n) { printf("[cellPad] SDL3.dll has no %s (too old?) -- XInput only\n", #n); fflush(stdout); return 0; }
     SDLFN(SDL_LOAD)
 
-    /* only the drivers XInput does not cover */
+    /* XInput itself is read by cellPad, so SDL's own XInput / RawInput drivers stay off.  v243P: WGI, GameInput and
+     * HIDAPI-Xbox stay ON, because an Xbox pad paired over Bluetooth on Windows 11 never reaches XInput at all --
+     * Windows exposes it through those instead, and the port used to drop it.  A pad XInput already owns would then
+     * be seen a second time, so rescan() skips a duplicate Xbox pad while XInput reports one.  PAD_SDL_XBOX=0 = off. */
     p_SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "0");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
-    p_SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "0");
-    p_SDL_SetHint(SDL_HINT_JOYSTICK_GAMEINPUT, "0");
-    p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
+    p_SDL_SetHint(SDL_HINT_JOYSTICK_WGI, s_xbox ? "1" : "0");
+    p_SDL_SetHint(SDL_HINT_JOYSTICK_GAMEINPUT, s_xbox ? "1" : "0");
+    p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, s_xbox ? "1" : "0");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, s_steam ? "1" : "0");
@@ -131,8 +138,9 @@ static int start(void)
     if (!p_SDL_Init(SDL_INIT_GAMEPAD)) {
         printf("[cellPad] SDL3 gamepad init failed: %s -- XInput only\n", p_SDL_GetError()); fflush(stdout); return 0;
     }
-    printf("[cellPad] SDL3 gamepads on (DualSense / DualShock 4%s; deadzone %.0f %%, touchpad %s, rumble %s)\n",
-           s_steam ? " / Steam Controller" : "", s_deadzone * 100.0f, s_touchpad ? "= SELECT" : "off", s_rumble ? "on" : "off");
+    printf("[cellPad] SDL3 gamepads on (DualSense / DualShock 4%s%s; deadzone %.0f %%, touchpad %s, rumble %s)\n",
+           s_steam ? " / Steam Controller" : "", s_xbox ? " / Xbox on Bluetooth" : "",
+           s_deadzone * 100.0f, s_touchpad ? "= SELECT" : "off", s_rumble ? "on" : "off");
     fflush(stdout);
     return 1;
 }
@@ -205,7 +213,9 @@ static void rescan(void)
         for (int i = 0; i < s_nopen; i++) if (s_open[i].id == ids[k]) open = 1;
         if (open) continue;
         const SDL_GamepadType t = p_SDL_GetGamepadTypeForID(ids[k]);
-        if (t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE) continue;   /* XInput has those */
+        /* v243P: an Xbox pad SDL sees is only a duplicate of one XInput is already reading.  With no XInput pad
+         * (an Xbox pad on Bluetooth) this is the ONLY way the pad reaches the game, so it must be opened. */
+        if ((t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE) && pad_xinput_connected_count() > 0) continue;
         SDL_Gamepad* g = p_SDL_OpenGamepad(ids[k]);
         if (!g) continue;
         OpenPad* o = &s_open[s_nopen++];
