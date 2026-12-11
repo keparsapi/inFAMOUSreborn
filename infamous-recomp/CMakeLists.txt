@@ -493,6 +493,20 @@ add_executable(${PROJECT_NAME}
     ${SPU_SOURCES}
 )
 
+# Port version: the checkout's VERSION file, baked into the executable so main.cpp (version_check) can compare the
+# tree it runs from with the build and warn when a checkout was updated but not rebuilt. A change to VERSION re-runs
+# CMake, so the definition never goes stale.
+set(_port_version_file "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
+if(EXISTS "${_port_version_file}")
+    file(STRINGS "${_port_version_file}" _port_version LIMIT_COUNT 1)
+    string(STRIP "${_port_version}" _port_version)
+else()
+    set(_port_version "dev")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_port_version_file}")
+target_compile_definitions(${PROJECT_NAME} PRIVATE INFAMOUS_PORT_VERSION="${_port_version}")
+message(STATUS "Port version:     ${_port_version}")
+
 # The title-specific host glue used to be the last sizeable body of hot code
 # left at clang-cl's baseline x86-64 target.  In particular stubs.cpp contains
 # frequently-called HLE shims, while main.cpp owns the FIFO/vblank pump.  The

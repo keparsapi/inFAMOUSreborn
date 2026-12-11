@@ -590,6 +590,78 @@ static void load_settings_ini(void)
     fprintf(stderr, "[settings] v194 settings.ini: %d values loaded\n", n);
 }
 
+/* v243Q PORT VERSION: VERSION at the checkout root is baked into this executable at build time
+ * (INFAMOUS_PORT_VERSION, set by CMakeLists.txt from the same file) and compared here with the VERSION file beside
+ * the tree. A file newer than the build means the checkout was updated and not rebuilt -- the one thing the
+ * installer's file-level update cannot notice by itself. PS3_VERSION_CHECK=0 silences the check. */
+#ifndef INFAMOUS_PORT_VERSION
+#define INFAMOUS_PORT_VERSION "dev"
+#endif
+static void version_num(const char** s, int* out)
+{
+    while (**s && (**s < '0' || **s > '9')) (*s)++;
+    if (!**s) { *out = 0; return; }
+    char* e = NULL;
+    const long v = strtol(*s, &e, 10);
+    *out = (int)(v > 0x7fffffffL ? 0x7fffffff : v);
+    *s = e;
+}
+static int version_cmp(const char* a, const char* b)
+{
+    for (int i = 0; i < 4; i++) {
+        int va = 0, vb = 0;
+        version_num(&a, &va); version_num(&b, &vb);
+        if (va != vb) return va < vb ? -1 : 1;
+    }
+    return 0;
+}
+static int version_read(const char* path, char* out, size_t n)
+{
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    const int ok = fgets(out, (int)n, f) != NULL;
+    fclose(f);
+    if (!ok) return 0;
+    out[strcspn(out, "\r\n\t ")] = 0;
+    return out[0] != 0;
+}
+static void version_check(void)
+{
+    const char* off = getenv("PS3_VERSION_CHECK");
+    if (off && *off == '0') return;
+    char path[512] = "VERSION", v[64] = {0};
+    int found = 0;
+#ifdef _WIN32
+    char exe[MAX_PATH];
+    if (GetModuleFileNameA(NULL, exe, MAX_PATH)) {
+        if (char* s = strrchr(exe, '\\')) *s = 0;
+        /* build-install/ and build-fast/ sit two levels below the checkout; a packaged tree one or none */
+        static const char* rel[] = { "\\..\\..\\VERSION", "\\..\\VERSION", "\\VERSION" };
+        for (size_t i = 0; i < sizeof rel / sizeof rel[0] && !found; i++) {
+            snprintf(path, sizeof path, "%s%s", exe, rel[i]);
+            found = version_read(path, v, sizeof v);
+        }
+    }
+#endif
+    if (!found) { snprintf(path, sizeof path, "VERSION"); found = version_read(path, v, sizeof v); }
+    if (!strcmp(INFAMOUS_PORT_VERSION, "dev")) {
+        fprintf(stderr, "[version] inFamous port dev build%s%s\n", found ? ", VERSION " : "", found ? v : "");
+        return;
+    }
+    if (!found) {
+        fprintf(stderr, "[version] inFamous port %s (no VERSION file beside the build)\n", INFAMOUS_PORT_VERSION);
+        return;
+    }
+    const int c = version_cmp(INFAMOUS_PORT_VERSION, v);
+    if (c < 0)
+        fprintf(stderr, "[version] !!! inFamous port %s is out of date: %s says %s -- run \"Update inFamous.cmd\" and rebuild\n",
+                INFAMOUS_PORT_VERSION, path, v);
+    else if (c > 0)
+        fprintf(stderr, "[version] inFamous port %s is newer than %s (%s): local build\n", INFAMOUS_PORT_VERSION, path, v);
+    else
+        fprintf(stderr, "[version] inFamous port %s up to date (%s)\n", INFAMOUS_PORT_VERSION, path);
+}
+
 /* v224: play launchers redirect stdout to a log file, but the old runner forced
  * that stream unbuffered and the guest TTY path also fflush()ed every write.
  * Besides the write syscall, this serialises every emitting guest thread on the
@@ -906,6 +978,7 @@ int main(int argc, char** argv)
      * messages below); changing buffering after I/O is undefined by stdio. */
     configure_stdout_buffering();
     load_settings_ini();
+    version_check();   /* v243Q: stale build against the checkout's VERSION */
     /* v242B LOW_CPU=1 (default OFF): opt-in preset for weak CPUs. These are QUALITY levers -- the game looks/animates
      * differently from the default -- so the preset only exists for users who choose it:
      *   ANIM_LOD=1        (v216) low-detail skeletons (job size <= ANIM_LOD_MAX) update their animation every other
