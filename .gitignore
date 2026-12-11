@@ -42,6 +42,7 @@ infamous-recomp/memdump/
 infamous-recomp/shadercache/
 infamous-recomp/gamedata/
 infamous-recomp/settings.ini
+infamous-recomp/update.ini
 *.log
 *.out.log
 *.err.log

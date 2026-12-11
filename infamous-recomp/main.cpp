@@ -662,6 +662,323 @@ static void version_check(void)
         fprintf(stderr, "[version] inFamous port %s up to date (%s)\n", INFAMOUS_PORT_VERSION, path);
 }
 
+/* v243R AUTO UPDATE ----------------------------------------------------------------------------------
+ * First start: ask whether to keep the port updated and which branch to follow (stable or dev). The
+ * choice lives in update.ini beside settings.ini -- the Settings menu rewrites settings.ini, so sharing
+ * that file would drop the answer. Every later start with AUTO=1 asks the installer whether its branch
+ * has anything newer (`infamous-installer update --check`, one machine-readable UPDATE-CHECK line):
+ *   stable -> download and rebuild on its own, no prompt;
+ *   dev    -> two separate confirmations (an update is a multi-minute rebuild and dev can break).
+ * The rebuild is started from a detached cmd script that waits for this PID to exit: the linker writes
+ * build-install/inFamousRecomp.exe, which Windows keeps locked while the game runs (LNK1104).
+ * PS3_UPDATE_PROMPT=0 skips the wizard, PS3_UPDATE_CHECK=0 the check, PS3_UPDATE_DRYRUN=1 logs only.
+ * GITHUB_TOKEN in the environment is inherited by the installer for a private [update] repository. */
+static int s_up_auto = 1, s_up_asked = 0;
+static char s_up_chan[32] = "stable", s_up_repo[128] = "";
+
+static void up_copy(char* dst, size_t n, const char* src)
+{
+    snprintf(dst, n, "%s", src ? src : "");
+}
+
+/* Branch/repo values end up on a cmd.exe command line, so keep them to characters GitHub and this
+ * port's installer accept. An unexpected update.ini can then only pick a name, not add a command. */
+static void up_sanitize(char* s, int repo)
+{
+    char* d = s;
+    for (const char* p = s; *p; p++) {
+        const int ok = (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                       *p == '-' || *p == '_' || *p == '.' || (repo && (*p == '/' || *p == ' '));
+        if (ok) *d++ = *p;
+    }
+    *d = 0;
+}
+
+static void up_ini_load(void)
+{
+    FILE* f = fopen("update.ini", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            char* eq = strchr(line, '=');
+            if (!eq || line[0] == ';' || line[0] == '#') continue;
+            *eq = 0;
+            char* v = eq + 1;
+            v[strcspn(v, "\r\n")] = 0;
+            if (!strcmp(line, "AUTO")) s_up_auto = atoi(v) != 0;
+            else if (!strcmp(line, "ASKED")) s_up_asked = atoi(v) != 0;
+            else if (!strcmp(line, "CHANNEL") && *v) up_copy(s_up_chan, sizeof s_up_chan, v);
+            else if (!strcmp(line, "REPO")) up_copy(s_up_repo, sizeof s_up_repo, v);
+        }
+        fclose(f);
+    }
+    const char* e;
+    if ((e = getenv("PS3_AUTO_UPDATE")) && *e) s_up_auto = atoi(e) != 0;
+    if ((e = getenv("PS3_UPDATE_CHANNEL")) && *e) up_copy(s_up_chan, sizeof s_up_chan, e);
+    if ((e = getenv("PS3_UPDATE_REPO")) && *e) up_copy(s_up_repo, sizeof s_up_repo, e);
+    up_sanitize(s_up_chan, 0);
+    up_sanitize(s_up_repo, 1);
+    if (!s_up_chan[0]) up_copy(s_up_chan, sizeof s_up_chan, "stable");
+}
+
+static void up_ini_save(void)
+{
+    FILE* f = fopen("update.ini", "w");
+    if (!f) return;
+    fprintf(f, "; Written by the inFamous PC port (first start, F2 menu can be added later).\n");
+    fprintf(f, "; AUTO=1 keeps the port updated, CHANNEL=stable|dev picks the branch.\n");
+    fprintf(f, "AUTO=%d\nCHANNEL=%s\nASKED=1\n", s_up_auto, s_up_chan);
+    if (s_up_repo[0]) fprintf(f, "REPO=%s\n", s_up_repo);
+    fclose(f);
+    fprintf(stderr, "[update] update.ini: AUTO=%d CHANNEL=%s\n", s_up_auto, s_up_chan);
+}
+
+#ifdef _WIN32
+/* Yes/No with Yes first and default: Enter walks the first-start wizard. */
+static int up_msg(const char* text)
+{
+    char first[96] = {0};
+    const size_t n = strcspn(text, "\n");
+    snprintf(first, sizeof first, "%.*s", (int)(n < sizeof first - 1 ? n : sizeof first - 1), text);
+    fprintf(stderr, "[update] dialog: %s\n", first);
+    const int r = MessageBoxA(NULL, text, "inFamous PC port - automatic updates",
+                              MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1 | MB_SETFOREGROUND | MB_TOPMOST);
+    fprintf(stderr, "[update] dialog answer: %d (%s)\n", r, r == IDYES ? "yes" : r == IDNO ? "no" : "other");
+    return r == IDYES;
+}
+
+/* The checkout root: build-install/ and build-fast/ sit two levels below it, a packaged tree one or
+ * none. Recognised by the installer it carries, not by guesswork. */
+static int up_root(char* out, size_t n)
+{
+    char exe[MAX_PATH];
+    if (!GetModuleFileNameA(NULL, exe, MAX_PATH)) return 0;
+    if (char* s = strrchr(exe, '\\')) *s = 0;
+    static const char* rel[] = { "\\..\\..", "\\..", "" };
+    for (size_t i = 0; i < sizeof rel / sizeof rel[0]; i++) {
+        char root[MAX_PATH], probe[MAX_PATH];
+        snprintf(root, sizeof root, "%s%s", exe, rel[i]);
+        snprintf(probe, sizeof probe, "%s\\installer\\target\\release\\infamous-installer.exe", root);
+        if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) { up_copy(out, n, root); return 1; }
+        snprintf(probe, sizeof probe, "%s\\installer\\infamous-installer.exe", root);
+        if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) { up_copy(out, n, root); return 1; }
+    }
+    return 0;
+}
+
+static void up_installer_exe(const char* root, char* out, size_t n)
+{
+    snprintf(out, n, "%s\\installer\\target\\release\\infamous-installer.exe", root);
+    if (GetFileAttributesA(out) == INVALID_FILE_ATTRIBUTES)
+        snprintf(out, n, "%s\\installer\\infamous-installer.exe", root);
+}
+
+/* Run a command line with stdout/stderr in a file, killed after timeout_ms. 0 = exit code 0, -1 =
+ * could not start, -2 = timed out. Used so an offline PC delays startup by seconds, not a minute. */
+static int up_run(const char* cmd, const char* log, int timeout_ms)
+{
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof sa;
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE h = CreateFileA(log, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = h;
+    si.hStdError = h;
+    si.hStdInput = INVALID_HANDLE_VALUE;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    char* mutable_cmd = _strdup(cmd);
+    const BOOL ok = mutable_cmd && CreateProcessA(NULL, mutable_cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                                                  NULL, NULL, &si, &pi);
+    free(mutable_cmd);
+    CloseHandle(h);
+    if (!ok) return -1;
+    const DWORD w = WaitForSingleObject(pi.hProcess, (DWORD)timeout_ms);
+    int rc;
+    if (w == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+        rc = -2;
+    } else {
+        DWORD ec = 1;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        rc = (int)ec;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return rc;
+}
+
+/* 1 = an update is available, 0 = current, negative = the check itself failed. */
+static int up_check(const char* root, const char* inst, char* commit, size_t cn, int* nfiles,
+                    unsigned long long* nbytes)
+{
+    char tmp[MAX_PATH];
+    if (!GetTempPathA(MAX_PATH, tmp)) return -1;
+    char log[MAX_PATH];
+    snprintf(log, sizeof log, "%sinfamous_update_check_%lu.txt", tmp, (unsigned long)GetCurrentProcessId());
+    char cmd[2048];
+    if (s_up_repo[0])
+        snprintf(cmd, sizeof cmd, "\"%s\" update --check --root \"%s\" --branch %s --repo %s",
+                 inst, root, s_up_chan, s_up_repo);
+    else
+        snprintf(cmd, sizeof cmd, "\"%s\" update --check --root \"%s\" --branch %s", inst, root, s_up_chan);
+    const int rc = up_run(cmd, log, 20000);
+    FILE* f = fopen(log, "r");
+    int avail = -1;
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            const char* m = strstr(line, "UPDATE-CHECK ");
+            if (!m) continue;
+            char state[32] = "";
+            if (sscanf(m + 13, "%31s %63s %d %llu", state, commit, nfiles, nbytes) >= 2)
+                avail = !strcmp(state, "available");
+            break;
+        }
+        fclose(f);
+    }
+    if (avail < 0) {
+        /* Keep the installer's own message next to it: the usual causes are no network, a bad
+         * repo/branch, or a private repository without GITHUB_TOKEN. */
+        fprintf(stderr, "[update] update --check failed (exit %d), output: %s\n", rc, log);
+        FILE* r = fopen(log, "r");
+        if (r) {
+            int n = 0;
+            char line[512];
+            while (n < 3 && fgets(line, sizeof line, r)) {
+                if (!strncmp(line, "ERROR:", 6)) { fprintf(stderr, "[update] %s", line); n++; }
+            }
+            fclose(r);
+        }
+    }
+    return avail < 0 ? -1 : avail;
+}
+
+/* Detached script: wait for this game process to exit, then let the installer download, rebuild and
+ * keep its console open only if something failed. */
+static int up_schedule(const char* root, const char* inst)
+{
+    char tmp[MAX_PATH];
+    if (!GetTempPathA(MAX_PATH, tmp)) return 0;
+    char script[MAX_PATH];
+    snprintf(script, sizeof script, "%sinfamous_auto_update_%lu.cmd", tmp, (unsigned long)GetCurrentProcessId());
+    FILE* f = fopen(script, "w");
+    if (!f) return 0;
+    fprintf(f, "@echo off\r\n");
+    fprintf(f, "rem Written by inFamousRecomp: apply the %s update after the game exits.\r\n", s_up_chan);
+    fprintf(f, ":wait\r\n");
+    fprintf(f, "tasklist /fi \"PID eq %lu\" /nh 2>nul | find /i \"inFamousRecomp\" >nul\r\n",
+            (unsigned long)GetCurrentProcessId());
+    fprintf(f, "if not errorlevel 1 (\r\n  timeout /t 2 /nobreak >nul\r\n  goto wait\r\n)\r\n");
+    fprintf(f, "cd /d \"%s\"\r\n", root);
+    if (s_up_repo[0])
+        fprintf(f, "\"%s\" update --root \"%s\" --branch %s --repo %s\r\n", inst, root, s_up_chan, s_up_repo);
+    else
+        fprintf(f, "\"%s\" update --root \"%s\" --branch %s\r\n", inst, root, s_up_chan);
+    fprintf(f, "if errorlevel 1 (\r\n  echo.\r\n  echo The update failed - see the message above.\r\n  pause\r\n)\r\n");
+    fclose(f);
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof cmd, "cmd.exe /c \"%s\"", script);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "[update] could not start %s\n", script);
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    fprintf(stderr, "[update] the %s update will run from %s once this game exits\n", s_up_chan, script);
+    return 1;
+}
+#endif /* _WIN32 */
+
+static void update_setup(void)
+{
+    up_ini_load();
+    const char* p = getenv("PS3_UPDATE_PROMPT");
+    const int can_prompt = !(p && *p == '0');
+    if (!s_up_asked) {
+#ifdef _WIN32
+        if (!can_prompt) {
+            fprintf(stderr, "[update] first start: wizard skipped (PS3_UPDATE_PROMPT=0), AUTO=%d CHANNEL=%s\n",
+                    s_up_auto, s_up_chan);
+        } else if (!up_msg("This is the first start of inFamous on this PC.\n\n"
+                           "Keep the game updated automatically from GitHub?\n\n"
+                           "Yes - set up automatic updates\n"
+                           "No  - never update automatically")) {
+            s_up_auto = 0;
+            fprintf(stderr, "[update] first start: automatic updates OFF\n");
+        } else {
+            s_up_auto = 1;
+            if (up_msg("Which builds should automatic updates follow?\n\n"
+                       "Yes - Stable: tested builds, an update installs on its own\n"
+                       "No  - Dev: newest builds, asks you twice before updating"))
+                up_copy(s_up_chan, sizeof s_up_chan, "stable");
+            else
+                up_copy(s_up_chan, sizeof s_up_chan, "dev");
+            fprintf(stderr, "[update] first start: automatic updates ON, channel %s\n", s_up_chan);
+        }
+#else
+        fprintf(stderr, "[update] automatic updates are Windows-only\n");
+        s_up_auto = 0;
+#endif
+        s_up_asked = 1;
+        up_ini_save();
+    }
+    fprintf(stderr, "[update] AUTO=%d CHANNEL=%s REPO=%s\n", s_up_auto, s_up_chan,
+            s_up_repo[0] ? s_up_repo : "(installer/infamous.toml)");
+    if (!s_up_auto) return;
+    const char* ck = getenv("PS3_UPDATE_CHECK");
+    if (ck && *ck == '0') { fprintf(stderr, "[update] check skipped (PS3_UPDATE_CHECK=0)\n"); return; }
+#ifdef _WIN32
+    char root[MAX_PATH], inst[MAX_PATH];
+    if (!up_root(root, sizeof root)) {
+        fprintf(stderr, "[update] no installer beside this build (installer/infamous-installer.exe); not checking\n");
+        return;
+    }
+    up_installer_exe(root, inst, sizeof inst);
+    char commit[64] = "";
+    int files = 0;
+    unsigned long long bytes = 0;
+    const int avail = up_check(root, inst, commit, sizeof commit, &files, &bytes);
+    if (avail < 0) return;
+    if (!avail) { fprintf(stderr, "[update] %s is up to date\n", s_up_chan); return; }
+    fprintf(stderr, "[update] %s has an update: %.10s, %d file(s), %.1f MB\n", s_up_chan, commit, files,
+            (double)bytes / (1024.0 * 1024.0));
+    if (getenv("PS3_UPDATE_DRYRUN")) {
+        fprintf(stderr, "[update] DRYRUN: %s\n",
+                !strcmp(s_up_chan, "dev") ? "dev would ask twice, then schedule" : "stable would schedule, no prompt");
+        return;
+    }
+    if (!strcmp(s_up_chan, "dev")) {
+        char text[768];
+        snprintf(text, sizeof text,
+                 "A dev update is available (%.10s):\n%d file(s), %.1f MB.\n\n"
+                 "Download and rebuild it after you quit the game?",
+                 commit, files, (double)bytes / (1024.0 * 1024.0));
+        if (!up_msg(text)) { fprintf(stderr, "[update] dev update declined\n"); return; }
+        snprintf(text, sizeof text,
+                 "Confirm the dev update:\n\n"
+                 "Dev builds are work in progress and can break the game.\n"
+                 "The update also rebuilds the port, which takes several minutes.\n\n"
+                 "Update anyway?");
+        if (!up_msg(text)) { fprintf(stderr, "[update] dev update declined at the second confirmation\n"); return; }
+        fprintf(stderr, "[update] dev update confirmed twice\n");
+    }
+    up_schedule(root, inst);
+#endif
+}
+
 /* v224: play launchers redirect stdout to a log file, but the old runner forced
  * that stream unbuffered and the guest TTY path also fflush()ed every write.
  * Besides the write syscall, this serialises every emitting guest thread on the
@@ -979,6 +1296,7 @@ int main(int argc, char** argv)
     configure_stdout_buffering();
     load_settings_ini();
     version_check();   /* v243Q: stale build against the checkout's VERSION */
+    update_setup();    /* v243R: first-start update wizard + stable/dev auto-update policy */
     /* v242B LOW_CPU=1 (default OFF): opt-in preset for weak CPUs. These are QUALITY levers -- the game looks/animates
      * differently from the default -- so the preset only exists for users who choose it:
      *   ANIM_LOD=1        (v216) low-detail skeletons (job size <= ANIM_LOD_MAX) update their animation every other
